@@ -50,18 +50,7 @@
    cd session-login
    ```
 
-2. 准备 Session 文件：
-
-   ```bat
-   copy session.example.json session.json
-   ```
-
-   用文本编辑器打开 `session.json`，把从浏览器里拿到的完整 Session JSON 粘贴进去。至少需要：
-   - `sessionToken`：会话令牌（必填）
-   - `statsigContext.deviceId`：设备 ID，保持与获取 Session 的浏览器一致
-   - `user.email`：账号邮箱，用来生成存档名
-
-   > 注意：`session.json` 已被 `.gitignore` 排除，粘贴真实令牌后不要提交、不要上传。
+2. 把 `session.example.json` 改名成 `session.json`，用记事本打开，把 GPT 的 Session 完整复制粘贴进去，保存即可。
 
 3. 双击 `start.bat` 打开交互菜单，或使用下面命令行方式。
 
@@ -178,18 +167,7 @@ py -3 session_login.py [选项]
    cd session-login
    ```
 
-2. Create your own Session file from the template:
-
-   ```bat
-   copy session.example.json session.json
-   ```
-
-   Open `session.json` in a text editor and paste the full Session JSON exported from your browser. Required fields:
-   - `sessionToken`: the session token (required)
-   - `statsigContext.deviceId`: device ID, keep it equal to the browser that produced the Session
-   - `user.email`: account email, used as the archive name
-
-   > `session.json` is listed in `.gitignore`. After pasting a real token, do not commit or upload it.
+2. Rename `session.example.json` to `session.json`, open it with Notepad, paste the full GPT Session JSON into it, and save.
 
 3. Double-click `start.bat` to open the interactive menu, or use the CLI options below.
 

@@ -1,0 +1,8 @@
+profile/
+profiles/
+accounts/
+bit_state.json
+devices.json
+session.json
+__pycache__/
+*.pyc

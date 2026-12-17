@@ -1,0 +1,22 @@
+{
+  "user": {
+    "id": "",
+    "email": ""
+  },
+  "account": {
+    "id": "",
+    "planType": ""
+  },
+  "authProvider": "",
+  "expires": "",
+  "accessToken": "",
+  "sessionToken": "",
+  "statsigContext": {
+    "locale": "",
+    "userAgent": "",
+    "deviceId": "",
+    "country": "",
+    "region": "",
+    "regionCode": ""
+  }
+}

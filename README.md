@@ -30,7 +30,7 @@
   - 只读本地 Cookie 分片，检测到令牌变化就拼好写回账号存档。
   - 连续 3 次读不到登录时，先用存档令牌在窗口内就地重写凭据并刷新；仍失败则在窗口内重新授权。
   - 拦截退出登录接口请求；页面跳到 logout 路由时立刻拉回首页。
-  - 全程不调用 `/api/auth/session`，不碰结算页和支付页（`/checkout`、`/payments`、`pay.openai.com`）。
+  - 全程不调用 `/api/auth/session`；结算页和支付页（`/checkout`、`/payments`、`pay.openai.com`）只做本地 Cookie 只读同步，不刷新、不注入脚本、不导航。
 - **令牌复用**：每轮操作只取一次 accessToken 缓存复用，遇到 401 才丢弃重取；每次页面内操作后从 Cookie 回写存档，避免旧令牌导致掉登录。
 
 ---
@@ -238,9 +238,10 @@ py -3 session_login.py --delete user@example.com
 
 - **默认开启**：每次通过本工具打开 Chrome 或比特窗口，都会自动为这个账号启动独立后台守护，无需设置。
 - **本地回读**：只从本地 Cookie 分片读取登录令牌，检测到变化就写回 `accounts/<邮箱>.json`，确保存档里始终是最新令牌。
+- **付款页只读同步**：窗口停在结算/支付页（`/checkout`、`/payments`、`pay.openai.com`）时，只从本地 Cookie 读取最新令牌并写回存档，不注入脚本、不刷新、不导航、不联网、不计入掉线。付款建单轮换令牌后存档也能跟上，下次打开不会用旧令牌覆盖新 Cookie。
 - **掉登录恢复**：此前读到过登录、随后连续 3 次读不到时，先用存档令牌在窗口内就地重写凭据并刷新页面；仍失败则在窗口内触发重新授权。整个窗口期内最多尝试两次。
 - **防退出拦截**：在页面脚本运行前装上防退出脚本，拦截注销接口请求；检测到页面要跳到注销路由时，先回写存档凭据再拉回首页。
-- **不惹事**：守护不调用 `/api/auth/session`（该接口每次调用都会重签 Cookie，可能导致正在使用的旧令牌失效），不访问结算页和支付页。
+- **不惹事**：守护不调用 `/api/auth/session`（该接口每次调用都会重签 Cookie，可能导致正在使用的旧令牌失效），不给结算页和支付页注入脚本，窗口里有付款页时也不会把 `auth.openai.com` 页面强行拉回首页。
 - **令牌缓存**：一轮操作只取一次 accessToken（JWT 剩余有效期大于 120 秒时复用），遇到 401 才丢弃重取；每次页面内操作后回写 Cookie 令牌。
 - **查看日志**：守护事件记录在 `profiles/<邮箱>/.sync.log`，不包含令牌和卡信息。
 
@@ -317,7 +318,7 @@ py -3 session_login.py --delete user@example.com
   - Reads only local cookie chunks; when the token changes, it writes the refreshed token back to the account archive.
   - After 3 consecutive misses (previously seen as logged in), rewrites credentials in place with the archived token and reloads; if that fails, triggers in-window re-authorization.
   - Blocks logout API requests and redirects logout routes back to the homepage.
-  - Never calls `/api/auth/session`, and never touches checkout or payment pages (`/checkout`, `/payments`, `pay.openai.com`).
+  - Never calls `/api/auth/session`; checkout and payment pages (`/checkout`, `/payments`, `pay.openai.com`) get local read-only cookie sync only — no reload, script injection, or navigation.
 - **Token reuse**: caches the access token per operation round (reused while JWT remaining lifetime exceeds 120 seconds) and refreshes once on 401; writes updated cookie tokens back to the archive after every in-page action.
 
 ### 3. Files
@@ -499,9 +500,10 @@ Card data is only used in process memory and the local browser page; it is never
 
 - **Always on**: opening a Chrome profile or BitBrowser window through this tool starts an independent background keeper for that account.
 - **Local read-back**: reads the token from local cookie chunks only and writes changes back to `accounts/<email>.json`.
+- **Read-only sync on payment pages**: while a window sits on `/checkout`, `/payments`, or `pay.openai.com`, the keeper only reads the latest token from local cookies and writes it to the archive — no script injection, reload, navigation, network call, or miss counting. Tokens rotated when an order is created stay in sync, so reopening never overwrites fresh cookies with an old token.
 - **Recovery**: after a previously detected login disappears 3 times in a row, it rewrites credentials in place using the archived token and reloads; if that fails, it triggers in-window re-authorization. At most two attempts each per window session.
 - **Logout guard**: injects a page script that blocks logout API calls and redirects logout routes back to the homepage after saving the current token.
-- **Non-intrusive**: never calls `/api/auth/session` (each call re-signs the session cookie and can invalidate a token in active use), and never touches checkout or payment pages.
+- **Non-intrusive**: never calls `/api/auth/session` (each call re-signs the session cookie and can invalidate a token in active use), never injects scripts into checkout or payment pages, and never pulls an `auth.openai.com` page back to the homepage while a payment page is open in the window.
 - **Token cache**: one access token per operation round, reused while the JWT has more than 120 seconds left, refreshed once on 401; cookie tokens are written back after every in-page action.
 - **Logs**: keeper events go to `profiles/<email>/.sync.log` and contain no tokens or card data.
 

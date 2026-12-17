@@ -508,6 +508,143 @@ def test_sync_loop_intercepts_logout_navigation_and_returns_home(monkeypatch):
     assert calls["navigate"] == session_login.CHATGPT
 
 
+def test_sync_loop_payment_page_syncs_local_token_read_only(monkeypatch):
+    calls = {"alive": 0, "merged": [], "guard": [], "repair": 0, "recover": 0, "chunk_ws": []}
+
+    def fake_alive(port):
+        calls["alive"] += 1
+        return calls["alive"] == 1
+
+    def fake_chunks(ws):
+        calls["chunk_ws"].append(ws)
+        return {
+            "__Secure-next-auth.session-token.0": "p" * 30,
+            "__Secure-next-auth.session-token.1": "q" * 30,
+        }
+
+    def no_session_api(*args, **kwargs):
+        raise AssertionError("付款页守护不应调用会话接口")
+
+    monkeypatch.setattr(session_login, "_port_alive", fake_alive)
+    monkeypatch.setattr(
+        session_login,
+        "_list_page_targets",
+        lambda port: [
+            {
+                "type": "page",
+                "url": "https://chatgpt.com/checkout/openai_llc/cs_test_1",
+                "webSocketDebuggerUrl": "ws://pay/1",
+            }
+        ],
+    )
+    monkeypatch.setattr(session_login, "_token_chunks_from", fake_chunks)
+    monkeypatch.setattr(
+        session_login, "_merge_cookie_token",
+        lambda ident, tok: calls["merged"].append(tok) or True,
+    )
+    monkeypatch.setattr(
+        session_login, "_install_logout_guard",
+        lambda ws: calls["guard"].append(ws) or True,
+    )
+    monkeypatch.setattr(
+        session_login, "_repair_runtime_cookies",
+        lambda *a, **k: calls.__setitem__("repair", calls["repair"] + 1) or True,
+    )
+    monkeypatch.setattr(
+        session_login, "_recover_session",
+        lambda ws: calls.__setitem__("recover", calls["recover"] + 1) or True,
+    )
+    monkeypatch.setattr(session_login, "_read_live_session", no_session_api)
+    monkeypatch.setattr(session_login, "_log_sync", lambda ident, msg: None)
+    monkeypatch.setattr(session_login.time, "sleep", lambda _s: None)
+    session_login._sync_session_loop(1234, "a@b.test")
+    assert calls["chunk_ws"] and set(calls["chunk_ws"]) == {"ws://pay/1"}
+    assert calls["merged"] == ["p" * 30 + "q" * 30]
+    assert calls["guard"] == []
+    assert calls["repair"] == 0
+    assert calls["recover"] == 0
+
+
+def test_sync_loop_skips_logout_guard_on_payment_page(monkeypatch):
+    calls = {"alive": 0, "guard": [], "merged": []}
+
+    def fake_alive(port):
+        calls["alive"] += 1
+        return calls["alive"] == 1
+
+    def fake_targets(port):
+        return [
+            {
+                "type": "page",
+                "url": "https://chatgpt.com/checkout/openai_llc/cs_1",
+                "webSocketDebuggerUrl": "ws://pay/1",
+            },
+            {"type": "page", "url": "https://chatgpt.com/", "webSocketDebuggerUrl": "ws://home/1"},
+        ]
+
+    def fake_chunks(ws):
+        return {
+            "__Secure-next-auth.session-token.0": "r" * 30,
+            "__Secure-next-auth.session-token.1": "s" * 30,
+        }
+
+    monkeypatch.setattr(session_login, "_port_alive", fake_alive)
+    monkeypatch.setattr(session_login, "_list_page_targets", fake_targets)
+    monkeypatch.setattr(session_login, "_token_chunks_from", fake_chunks)
+    monkeypatch.setattr(
+        session_login, "_merge_cookie_token",
+        lambda ident, tok: calls["merged"].append(tok) or True,
+    )
+    monkeypatch.setattr(
+        session_login, "_install_logout_guard",
+        lambda ws: calls["guard"].append(ws) or True,
+    )
+    monkeypatch.setattr(session_login, "_log_sync", lambda ident, msg: None)
+    monkeypatch.setattr(session_login.time, "sleep", lambda _s: None)
+    session_login._sync_session_loop(1234, "a@b.test")
+    assert calls["guard"] == ["ws://home/1"]
+    assert calls["merged"] == ["r" * 30 + "s" * 30]
+
+
+def test_sync_loop_does_not_pull_auth_page_during_payment(monkeypatch):
+    calls = {"alive": 0, "repair": 0}
+
+    def fake_alive(port):
+        calls["alive"] += 1
+        return calls["alive"] == 1
+
+    def fake_targets(port):
+        return [
+            {
+                "type": "page",
+                "url": "https://chatgpt.com/checkout/openai_llc/cs_1",
+                "webSocketDebuggerUrl": "ws://pay/1",
+            },
+            {
+                "type": "page",
+                "url": "https://auth.openai.com/consent",
+                "webSocketDebuggerUrl": "ws://auth/1",
+            },
+        ]
+
+    monkeypatch.setattr(session_login, "_port_alive", fake_alive)
+    monkeypatch.setattr(session_login, "_list_page_targets", fake_targets)
+    monkeypatch.setattr(
+        session_login, "_token_chunks_from",
+        lambda ws: {"__Secure-next-auth.session-token.0": "x" * 40},
+    )
+    monkeypatch.setattr(session_login, "_merge_cookie_token", lambda ident, tok: True)
+    monkeypatch.setattr(session_login, "_install_logout_guard", lambda ws: True)
+    monkeypatch.setattr(
+        session_login, "_repair_runtime_cookies",
+        lambda *a, **k: calls.__setitem__("repair", calls["repair"] + 1) or True,
+    )
+    monkeypatch.setattr(session_login, "_log_sync", lambda ident, msg: None)
+    monkeypatch.setattr(session_login.time, "sleep", lambda _s: None)
+    session_login._sync_session_loop(1234, "a@b.test")
+    assert calls["repair"] == 0
+
+
 def test_payment_credentials_from_raw_supports_flat_and_nested():
     flat = json.dumps({"accessToken": "tok", "account": {"id": "acc-1"}})
     assert session_login._payment_credentials_from_raw(flat) == ("tok", "acc-1")

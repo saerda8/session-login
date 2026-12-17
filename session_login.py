@@ -1245,6 +1245,7 @@ def _sync_session_loop(
             continue
 
         targets = _list_page_targets(watch_target)
+        payment_pages = [t for t in targets if _is_payment_url(str(t.get("url") or ""))]
 
         # 页面只要准备去退出登录，立刻先重写存档凭据再拉回首页
         logout_target = next(
@@ -1274,6 +1275,8 @@ def _sync_session_loop(
         for target in targets:
             url = str(target.get("url") or "")
             ws = str(target.get("webSocketDebuggerUrl") or "")
+            if _is_payment_url(url):
+                continue  # 结算/支付页不注入任何脚本
             if not ws or not ("chatgpt.com" in url or "auth.openai.com" in url):
                 continue
             if ws not in guarded_ws and _install_logout_guard(ws):
@@ -1283,6 +1286,27 @@ def _sync_session_loop(
 
         ws_url = _first_chatgpt_ws(watch_target)
         if not ws_url:
+            # 结算/支付页只做本地只读同步：付款建单会轮换登录令牌，读到变化就写回存档；
+            # 不注入脚本、不刷新、不导航、不联网，也不计入掉线或触发自愈。
+            if payment_pages:
+                pay_ws = next(
+                    (
+                        str(t.get("webSocketDebuggerUrl") or "")
+                        for t in payment_pages
+                        if t.get("webSocketDebuggerUrl")
+                    ),
+                    "",
+                )
+                if pay_ws:
+                    chunks = _token_chunks_from(pay_ws)
+                    token_now = _token_from_chunks(chunks)
+                    sig = _chunks_signature(chunks)
+                    if token_now and sig != baseline:
+                        if _merge_cookie_token(identity, token_now):
+                            _log_sync(identity, "结算/支付页读取到最新令牌并写回存档")
+                        baseline = sig
+                time.sleep(interval)
+                continue
             # 页面停在 auth.openai.com 登录页等非首页：本地 Cookie 还在就直接拉回首页
             for target in targets:
                 url = str(target.get("url") or "")

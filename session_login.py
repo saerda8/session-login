@@ -1737,8 +1737,8 @@ def login_with_chrome(
     )
     if used_saved:
         print(
-            f"\n检测到 [{identity}] 本机存档里的登录令牌比传入的更新，"
-            "已自动改用最新凭据，避免用旧令牌覆盖后掉登录。"
+            f"\n检测到 [{identity}] 传入的登录令牌已不是当前凭据（打开后页面会自动轮换令牌），"
+            "已自动改用本机存档里的当前有效凭据，避免用旧令牌覆盖后掉登录。"
         )
     write_cookies_offline(profile_dir, session_token, chrome_exe=chrome_exe, device_id=device_id)
     open_clean_chrome(profile_dir, url=CHATGPT, chrome_exe=chrome_exe, sync_identity=identity)
@@ -2096,8 +2096,8 @@ def login_with_bitbrowser(
     )
     if used_saved:
         print(
-            f"\n检测到 [{identity}] 本机存档里的登录令牌比传入的更新，"
-            "已自动改用最新凭据，避免用旧令牌覆盖后掉登录。"
+            f"\n检测到 [{identity}] 传入的登录令牌已不是当前凭据（打开后页面会自动轮换令牌），"
+            "已自动改用本机存档里的当前有效凭据，避免用旧令牌覆盖后掉登录。"
         )
 
     # 1. 更新窗口备注与默认官网网址
@@ -3793,7 +3793,10 @@ def interactive_menu(default_session_file: Path) -> None:
                     if info["identity"] and not used_saved:
                         save_account(info["raw"], info["identity"])
                     if used_saved:
-                        print("\n检测到 session.json 里还是旧令牌，已自动改用本机存档里的最新登录凭据，避免掉登录。")
+                        print(
+                            "\n检测到 session.json 还是上次粘贴时的令牌（首次打开后已被页面自动轮换）；"
+                            "已改用本机存档里的当前有效凭据，避免掉登录。"
+                        )
                     if not alive:
                         print(f"\n提醒：该号登录令牌已被服务端判为失效（{why}），打开后可能需要在窗口里重新登录一次。")
                     prof = login_with_chrome(
@@ -3834,7 +3837,10 @@ def interactive_menu(default_session_file: Path) -> None:
                 if info["identity"] and not used_saved:
                     save_account(info["raw"], info["identity"])
                 if used_saved:
-                    print("\n检测到 session.json 里还是旧令牌，已自动改用本机存档里的最新登录凭据，避免掉登录。")
+                    print(
+                            "\n检测到 session.json 还是上次粘贴时的令牌（首次打开后已被页面自动轮换）；"
+                            "已改用本机存档里的当前有效凭据，避免掉登录。"
+                        )
                 win = _choose_bit_window(f"要把 [{ident}] 登录到第几个比特窗口")
                 if not win:
                     continue
@@ -4175,7 +4181,10 @@ def main() -> None:
             save_account(info["raw"], info["identity"])
             print(f"已保存账号：{info['identity']}（共 {len(list_accounts())} 个）")
         elif used_saved:
-            print("\n检测到该 Session 文件里还是旧令牌，已自动改用本机存档里的最新登录凭据，避免掉登录。")
+            print(
+                "\n检测到该 Session 文件还是上次粘贴时的令牌（首次打开后已被页面自动轮换）；"
+                "已改用本机存档里的当前有效凭据，避免掉登录。"
+            )
         if args.browser == "bit" or args.bit_seq:
             if args.bit_seq:
                 win = resolve_bit_window(list_bit_windows(auto_launch=True), args.bit_seq)

@@ -244,6 +244,7 @@ py -3 session_login.py --delete user@example.com
 - **掉登录恢复**：此前读到过登录、随后连续 3 次读不到时，先用存档令牌在窗口内就地重写凭据并刷新页面；仍失败则在窗口内触发重新授权。整个窗口期内最多尝试两次。
 - **防退出拦截**：在页面脚本运行前装上防退出脚本，拦截注销接口请求；检测到页面要跳到注销路由时，先回写存档凭据再拉回首页。
 - **防双开保护**：打开窗口前自动关闭普通 Chrome 里标题含 ChatGPT/OpenAI 的窗口；同一账号的旧工具窗口、其它运行中的比特窗口会先关闭，本地 Chrome 与比特窗口也不会同时占用同一账号。守护运行期间每 30 秒巡看一次，发现外部 ChatGPT 窗口会自动关闭，避免两边同时使用同一份会话导致令牌轮换掉登录。
+- **防旧令牌覆盖**：ChatGPT 页面加载时会轮换 `sessionToken`；重复打开同一账号时，如果 `session.json` 里还是旧令牌而本机存档已更新，程序会自动优先使用存档里的最新登录凭据，不再把旧令牌写回浏览器，避免出现 `token_revoked` 掉登录。守护在自愈前也会再次确认页面当前 Cookie，避免拿旧令牌覆盖刚轮换的新登录态。
 - **登录页与过期保护**：页面提示登录会话已过期时，停止用旧 Cookie 覆盖，改为在窗口内重新授权；页面停在登录页时不刷新、不拉回、不覆盖，登录成功后的新 Cookie 自动写回存档。
 - **不惹事**：守护不调用 `/api/auth/session`（该接口每次调用都会重签 Cookie，可能导致正在使用的旧令牌失效），不给结算页和支付页注入脚本，窗口里有付款页时也不会把 `auth.openai.com` 页面强行拉回首页。
 - **令牌缓存**：一轮操作只取一次 accessToken（JWT 剩余有效期大于 120 秒时复用），遇到 401 才丢弃重取；每次页面内操作后回写 Cookie 令牌。
@@ -325,6 +326,7 @@ py -3 session_login.py --delete user@example.com
   - Stops rewriting old cookies when the page says the session has expired and switches to in-window re-authorization; when the page is on a login screen it does not reload, redirect, or overwrite, and writes the newly obtained cookies back to the archive.
   - Never calls `/api/auth/session`; checkout and payment pages (`/checkout`, `/payments`, `pay.openai.com`) get local read-only cookie sync only — no reload, script injection, or navigation.
 - **Anti-double-open protection**: before opening a window, automatically closes plain Chrome windows whose title contains ChatGPT/OpenAI, any old tool window for the same account, and any other running BitBrowser window for that account. While the keeper runs, it checks every 30 seconds and closes external ChatGPT windows, preventing two browsers from consuming the same session and rotating tokens.
+- **Stale-token protection**: ChatGPT rotates `sessionToken` on page load. When reopening an account with an older `session.json` while the local archive is already newer, the tool automatically uses the archived latest credentials instead of writing the stale token back into the browser, preventing `token_revoked` logouts. Before self-healing, the keeper also re-checks the current page cookie so an old token never overwrites a freshly rotated login state.
 - **No-login-screen overwrite**: when a login screen or expiry prompt appears, the keeper waits for the new cookies instead of overwriting them; once login succeeds, the new cookies are written back to the archive automatically.
 - **Token reuse**: caches the access token per operation round (reused while JWT remaining lifetime exceeds 120 seconds) and refreshes once on 401; writes updated cookie tokens back to the archive after every in-page action.
 

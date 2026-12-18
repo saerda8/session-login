@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -15,12 +16,13 @@ import session_login
 
 
 @pytest.fixture(autouse=True)
-def _isolate_browser_window_hooks(monkeypatch):
-    # 单元测试绝不枚举或关闭本机真实的 Chrome/比特浏览器窗口
+def _isolate_browser_window_hooks(monkeypatch, tmp_path):
+    # 单元测试绝不枚举或关闭本机真实的 Chrome/比特浏览器窗口，也不碰真实 session.json
     monkeypatch.setattr(session_login, "_chrome_root_commandlines", lambda: {})
     monkeypatch.setattr(session_login, "_warn_if_session_expired", lambda *a, **k: False)
     monkeypatch.setattr(session_login, "_account_chrome_running", lambda d: False)
     monkeypatch.setattr(session_login, "_FOREIGN_CLEAR_AT", 0.0)
+    monkeypatch.setattr(session_login, "DEFAULT_SESSION_FILE", tmp_path / "no-default-session.json")
 
 
 def test_read_session_accepts_nested_and_flat(tmp_path):
@@ -1291,3 +1293,124 @@ def test_close_other_bit_windows_for_same_account(monkeypatch):
     session_login._close_other_bit_windows_for_account("a@b.test", "2", api_base="http://local")
     closes = [payload["id"] for path, payload in calls if path == "/browser/close"]
     assert closes == ["old"]
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def test_prefer_newer_saved_info_prefers_rotated_archive(tmp_path, monkeypatch):
+    accounts = tmp_path / "accounts"
+    sf = tmp_path / "session.json"
+    monkeypatch.setattr(session_login, "ACCOUNTS", accounts)
+    ident = "a@b.test"
+    acct = accounts / f"{ident}.json"
+    _write_json(sf, {"sessionToken": "old-tok", "user": {"email": ident}})
+    _write_json(acct, {"sessionToken": "new-tok", "user": {"email": ident}})
+    os.utime(sf, (1000, 1000))
+    os.utime(acct, (2000, 2000))
+    info = session_login.read_session(sf.read_text(encoding="utf-8"))
+    chosen, used = session_login._prefer_newer_saved_info(info, sf)
+    assert used is True
+    assert chosen["session_token"] == "new-tok"
+
+
+def test_prefer_newer_saved_info_uses_freshly_pasted_session(tmp_path, monkeypatch):
+    accounts = tmp_path / "accounts"
+    sf = tmp_path / "session.json"
+    monkeypatch.setattr(session_login, "ACCOUNTS", accounts)
+    ident = "a@b.test"
+    acct = accounts / f"{ident}.json"
+    _write_json(acct, {"sessionToken": "old-saved", "user": {"email": ident}})
+    _write_json(sf, {"sessionToken": "fresh-pasted", "user": {"email": ident}})
+    os.utime(acct, (1000, 1000))
+    os.utime(sf, (2000, 2000))
+    info = session_login.read_session(sf.read_text(encoding="utf-8"))
+    chosen, used = session_login._prefer_newer_saved_info(info, sf)
+    assert used is False
+    assert chosen["session_token"] == "fresh-pasted"
+
+
+def test_resolve_token_before_write_uses_saved_after_window_closed(tmp_path, monkeypatch):
+    accounts = tmp_path / "accounts"
+    monkeypatch.setattr(session_login, "ACCOUNTS", accounts)
+    ident = "a@b.test"
+    _write_json(accounts / f"{ident}.json", {"sessionToken": "fresh-from-window", "user": {"email": ident}})
+    token, used = session_login._resolve_token_before_write(ident, "old-before-close", "old-before-close")
+    assert used is True
+    assert token == "fresh-from-window"
+
+
+def test_login_with_chrome_uses_newer_saved_token_not_old_session_file(tmp_path, monkeypatch):
+    accounts = tmp_path / "accounts"
+    sf = tmp_path / "session.json"
+    monkeypatch.setattr(session_login, "ACCOUNTS", accounts)
+    monkeypatch.setattr(session_login, "DEFAULT_SESSION_FILE", sf)
+    ident = "a@b.test"
+    acct = accounts / f"{ident}.json"
+    _write_json(sf, {"sessionToken": "old-tok", "user": {"email": ident}})
+    _write_json(acct, {"sessionToken": "new-tok", "user": {"email": ident}})
+    os.utime(sf, (1000, 1000))
+    os.utime(acct, (2000, 2000))
+    written = []
+    prof = tmp_path / "prof"
+    monkeypatch.setattr(session_login, "account_profile_dir", lambda *a, **k: prof)
+    monkeypatch.setattr(session_login, "find_chrome_exe", lambda: "chrome.exe")
+    monkeypatch.setattr(session_login, "_clear_foreign_chatgpt_windows", lambda *a, **k: True)
+    monkeypatch.setattr(session_login, "_close_other_bit_windows_for_account", lambda *a, **k: None)
+    monkeypatch.setattr(session_login, "write_cookies_offline", lambda d, tok, **k: written.append(tok))
+    monkeypatch.setattr(session_login, "open_clean_chrome", lambda *a, **k: None)
+    monkeypatch.setattr(session_login, "_load_debug_port", lambda d: 0)
+    session_login.login_with_chrome("old-tok", ident, source_file=sf)
+    assert written == ["new-tok"]
+
+
+def test_sync_loop_rechecks_cookie_before_healing_with_old_token(monkeypatch):
+    state = {"chunk_calls": 0, "repairs": 0, "merged": [], "target_calls": 0}
+    first_chunks = {
+        "__Secure-next-auth.session-token.0": "a" * 30,
+        "__Secure-next-auth.session-token.1": "b" * 30,
+    }
+    rotated_chunks = {
+        "__Secure-next-auth.session-token.0": "c" * 30,
+        "__Secure-next-auth.session-token.1": "d" * 30,
+    }
+
+    def fake_chunks(ws):
+        state["chunk_calls"] += 1
+        n = state["chunk_calls"]
+        if n == 1:
+            return dict(first_chunks)
+        if n in (2, 3, 4):
+            return {}
+        if n == 5:
+            return dict(rotated_chunks)
+        return {}
+
+    def fake_targets(port):
+        state["target_calls"] += 1
+        if state["target_calls"] > 8:
+            return []
+        return [{"type": "page", "url": "https://chatgpt.com/", "webSocketDebuggerUrl": "ws://x/1"}]
+
+    def fake_repair(*args, **kwargs):
+        state["repairs"] += 1
+        return True
+
+    monkeypatch.setattr(session_login, "_port_alive", lambda port: state["target_calls"] <= 8)
+    monkeypatch.setattr(session_login, "_list_page_targets", fake_targets)
+    monkeypatch.setattr(session_login, "_token_chunks_from", fake_chunks)
+    monkeypatch.setattr(session_login, "_install_logout_guard", lambda ws: True)
+    monkeypatch.setattr(session_login, "_merge_cookie_token", lambda ident, tok: state["merged"].append(tok) or True)
+    monkeypatch.setattr(session_login, "_repair_runtime_cookies", fake_repair)
+    monkeypatch.setattr(session_login, "_recover_session", lambda ws: True)
+    monkeypatch.setattr(session_login, "_page_has_session_expired", lambda ws: False)
+    monkeypatch.setattr(session_login, "_page_is_login_screen", lambda ws: False)
+    monkeypatch.setattr(session_login, "_log_sync", lambda ident, msg: None)
+    monkeypatch.setattr(session_login, "_account_session_token", lambda ident: "old-saved")
+    monkeypatch.setattr(session_login, "_account_device_id", lambda ident: "did")
+    monkeypatch.setattr(session_login.time, "sleep", lambda _s: None)
+    session_login._sync_session_loop(1234, "a@b.test")
+    assert state["repairs"] == 0
+    assert state["merged"] == ["a" * 30 + "b" * 30, "c" * 30 + "d" * 30]

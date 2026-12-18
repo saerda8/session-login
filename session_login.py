@@ -43,6 +43,7 @@ LEGACY_PROFILE = HERE / "profile"
 PROFILES = HERE / "profiles"
 ACCOUNTS = HERE / "accounts"
 BIT_STATE_FILE = HERE / "bit_state.json"
+DEFAULT_SESSION_FILE = HERE / "session.json"
 COOKIE_NAME = "__Secure-next-auth.session-token"
 # 换号或重登时需要清除的 ChatGPT 旧账号身份相关 Cookie（保留 cf_clearance / __cf_bm 等放行凭证）
 AUTH_COOKIE_EXACT = {
@@ -898,7 +899,7 @@ def _merge_cookie_token(identity: str, token: str) -> bool:
     if not token:
         return False
     try:
-        old = json.loads(load_account(identity))
+        old = json.loads(load_account(identity, ACCOUNTS))
     except Exception:
         return False
     if not isinstance(old, dict):
@@ -914,8 +915,68 @@ def _merge_cookie_token(identity: str, token: str) -> bool:
     after = json.dumps(old, ensure_ascii=False)
     if after == before:
         return False
-    save_account(after, identity)
+    save_account(after, identity, ACCOUNTS)
     return True
+
+
+def _account_record_path(identity: str) -> Path:
+    return ACCOUNTS / f"{_safe(identity or 'default')}.json"
+
+
+def _prefer_newer_saved_info(
+    info: dict, session_file: Path | None = None
+) -> tuple[dict, bool]:
+    """默认 session.json 还是旧令牌、而本机存档已经更新时，优先使用存档里的最新凭据。"""
+    identity = str(info.get("identity") or "default")
+    acct = _account_record_path(identity)
+    if not acct.is_file():
+        return info, False
+    src = session_file if session_file is not None else DEFAULT_SESSION_FILE
+    try:
+        if not src.is_file():
+            return info, False
+        if acct.stat().st_mtime <= src.stat().st_mtime:
+            return info, False
+        src_info = read_session(src.read_text(encoding="utf-8-sig"))
+        if (src_info.get("identity") or "default") != identity:
+            return info, False
+        if src_info.get("session_token") != info.get("session_token"):
+            return info, False
+        saved = read_session(acct.read_text(encoding="utf-8-sig"))
+        if not saved.get("session_token") or saved["session_token"] == info.get("session_token"):
+            return info, False
+        return saved, True
+    except (Exception, SystemExit):
+        return info, False
+
+
+def _resolve_token_before_write(
+    identity: str,
+    token: str,
+    saved_token_before: str = "",
+    source_file: Path | None = None,
+) -> tuple[str, bool]:
+    """写入浏览器前，防止旧令牌覆盖本机刚轮换（或刚关闭窗口时守护同步）的新令牌。"""
+    saved_token = _account_session_token(identity)
+    if not saved_token or saved_token == token:
+        return token, False
+    if saved_token_before and token == saved_token_before and saved_token != saved_token_before:
+        return saved_token, True
+    src = source_file if source_file is not None else DEFAULT_SESSION_FILE
+    try:
+        if src.is_file():
+            src_info = read_session(src.read_text(encoding="utf-8-sig"))
+            acct = _account_record_path(identity)
+            if (
+                (src_info.get("identity") or "default") == (identity or "default")
+                and src_info.get("session_token") == token
+                and acct.is_file()
+                and acct.stat().st_mtime > src.stat().st_mtime
+            ):
+                return saved_token, True
+    except (Exception, SystemExit):
+        pass
+    return token, False
 
 
 def _read_live_session(target: object) -> dict | None:
@@ -1391,14 +1452,14 @@ def _warn_if_session_expired(target: object, wait_seconds: float = 3.5) -> bool:
 
 def _account_session_token(identity: str) -> str:
     try:
-        return str(read_session(load_account(identity))["session_token"])
+        return str(read_session(load_account(identity, ACCOUNTS))["session_token"])
     except (Exception, SystemExit):
         return ""
 
 
 def _account_device_id(identity: str) -> str:
     try:
-        return str(read_session(load_account(identity)).get("device_id") or "")
+        return str(read_session(load_account(identity, ACCOUNTS)).get("device_id") or "")
     except (Exception, SystemExit):
         return ""
 
@@ -1616,6 +1677,18 @@ def _sync_session_loop(
                 continue
 
         if misses >= 3 and had_login and not stale_login and ws_url:
+            # 写回前再确认一次页面当前 Cookie，避免在令牌刚轮换的瞬间用旧存档令牌覆盖新登录态
+            fresh_chunks = _token_chunks_from(ws_url)
+            fresh_token = _token_from_chunks(fresh_chunks)
+            if fresh_token:
+                fresh_sig = _chunks_signature(fresh_chunks)
+                if fresh_chunks and fresh_sig != baseline:
+                    _merge_cookie_token(identity, fresh_token)
+                    _log_sync(identity, "掉登录复查读到最新令牌并写回存档")
+                misses = 0
+                baseline = fresh_sig
+                time.sleep(interval)
+                continue
             if repairs < 2:
                 token = _account_session_token(identity)
                 if token and _repair_runtime_cookies(
@@ -1643,9 +1716,15 @@ def _sync_session_loop(
         time.sleep(interval)
 
 
-def login_with_chrome(session_token: str, identity: str, device_id: str = "") -> Path:
+def login_with_chrome(
+    session_token: str,
+    identity: str,
+    device_id: str = "",
+    source_file: Path | None = None,
+) -> Path:
     profile_dir = account_profile_dir(identity or "default")
     chrome_exe = find_chrome_exe()
+    started_saved_token = _account_session_token(identity or "default")
     _clear_foreign_chatgpt_windows()
     _close_other_bit_windows_for_account(identity or "default")
     if _account_chrome_running(profile_dir):
@@ -1653,6 +1732,14 @@ def login_with_chrome(session_token: str, identity: str, device_id: str = "") ->
             print(f"\n检测到 [{identity}] 的 Chrome 窗口已打开，已先关闭旧窗口再写入最新登录凭据。")
         else:
             raise SystemExit(f"[{identity}] 的 Chrome 窗口正在运行且未能自动关闭，请先手动关闭该窗口后再试。")
+    session_token, used_saved = _resolve_token_before_write(
+        identity or "default", session_token, started_saved_token, source_file
+    )
+    if used_saved:
+        print(
+            f"\n检测到 [{identity}] 本机存档里的登录令牌比传入的更新，"
+            "已自动改用最新凭据，避免用旧令牌覆盖后掉登录。"
+        )
     write_cookies_offline(profile_dir, session_token, chrome_exe=chrome_exe, device_id=device_id)
     open_clean_chrome(profile_dir, url=CHATGPT, chrome_exe=chrome_exe, sync_identity=identity)
     port = _load_debug_port(profile_dir)
@@ -1956,11 +2043,13 @@ def login_with_bitbrowser(
     api_base: str | None = None,
     state_file: Path = BIT_STATE_FILE,
     device_id: str = "",
+    source_file: Path | None = None,
 ) -> dict:
     base = (api_base or bitbrowser_api_base()).rstrip("/")
     browser_id = str(window.get("id") or "").strip()
     if not browser_id:
         raise SystemExit("比特窗口缺少 id")
+    started_saved_token = _account_session_token(identity or "default")
     _clear_foreign_chatgpt_windows()
     local_profile = account_profile_dir(identity or "default")
     if _account_chrome_running(local_profile) and _close_account_chrome_window(local_profile):
@@ -2001,6 +2090,15 @@ def login_with_bitbrowser(
 
     # 同一账号若还在别的比特窗口运行，先关掉旧窗口，避免双开抢同一登录会话
     _close_other_bit_windows_for_account(identity, seq_key, api_base=base)
+
+    session_token, used_saved = _resolve_token_before_write(
+        identity or "default", session_token, started_saved_token, source_file
+    )
+    if used_saved:
+        print(
+            f"\n检测到 [{identity}] 本机存档里的登录令牌比传入的更新，"
+            "已自动改用最新凭据，避免用旧令牌覆盖后掉登录。"
+        )
 
     # 1. 更新窗口备注与默认官网网址
     bit_post(
@@ -3683,6 +3781,7 @@ def interactive_menu(default_session_file: Path) -> None:
             try:
                 info = read_session(str(default_session_file))
                 ident = info["identity"] or "default"
+                info, used_saved = _prefer_newer_saved_info(info, default_session_file)
                 _clear_foreign_chatgpt_windows()
                 alive, why = check_account_alive(info["raw"])
                 existing_prof = account_profile_dir(ident)
@@ -3691,11 +3790,15 @@ def interactive_menu(default_session_file: Path) -> None:
                     print(f"\n该号导入的登录令牌已失效（{why}），但本机该账号已有可用登录态。")
                     print("已直接打开原有窗口，没有用旧会话覆盖它。")
                 else:
-                    if info["identity"]:
+                    if info["identity"] and not used_saved:
                         save_account(info["raw"], info["identity"])
+                    if used_saved:
+                        print("\n检测到 session.json 里还是旧令牌，已自动改用本机存档里的最新登录凭据，避免掉登录。")
                     if not alive:
                         print(f"\n提醒：该号登录令牌已被服务端判为失效（{why}），打开后可能需要在窗口里重新登录一次。")
-                    prof = login_with_chrome(info["session_token"], ident, info.get("device_id", ""))
+                    prof = login_with_chrome(
+                        info["session_token"], ident, info.get("device_id", ""), source_file=default_session_file
+                    )
                     print(f"\n已拉起纯净 Chrome：{ident}（目录：{prof.name}）")
             except SystemExit as exc:
                 print(f"\n提示：{exc}")
@@ -3726,13 +3829,19 @@ def interactive_menu(default_session_file: Path) -> None:
             try:
                 info = read_session(str(default_session_file))
                 ident = info["identity"] or "default"
+                info, used_saved = _prefer_newer_saved_info(info, default_session_file)
                 _clear_foreign_chatgpt_windows()
-                if info["identity"]:
+                if info["identity"] and not used_saved:
                     save_account(info["raw"], info["identity"])
+                if used_saved:
+                    print("\n检测到 session.json 里还是旧令牌，已自动改用本机存档里的最新登录凭据，避免掉登录。")
                 win = _choose_bit_window(f"要把 [{ident}] 登录到第几个比特窗口")
                 if not win:
                     continue
-                login_with_bitbrowser(info["session_token"], ident, win, device_id=info.get("device_id", ""))
+                login_with_bitbrowser(
+                    info["session_token"], ident, win,
+                    device_id=info.get("device_id", ""), source_file=default_session_file,
+                )
                 print(f"\n已在比特浏览器窗口 [{win.get('seq')}] 打开：{ident}")
             except SystemExit as exc:
                 print(f"\n提示：{exc}")
@@ -4053,10 +4162,20 @@ def main() -> None:
 
     if args.session:
         info = read_session(args.session)
+        source_file: Path | None = None
+        try:
+            candidate = Path(args.session)
+            if candidate.is_file():
+                source_file = candidate
+        except (OSError, ValueError):
+            source_file = None
+        info, used_saved = _prefer_newer_saved_info(info, source_file)
         ident = info["identity"] or "default"
-        if info["identity"]:
+        if info["identity"] and not used_saved:
             save_account(info["raw"], info["identity"])
             print(f"已保存账号：{info['identity']}（共 {len(list_accounts())} 个）")
+        elif used_saved:
+            print("\n检测到该 Session 文件里还是旧令牌，已自动改用本机存档里的最新登录凭据，避免掉登录。")
         if args.browser == "bit" or args.bit_seq:
             if args.bit_seq:
                 win = resolve_bit_window(list_bit_windows(auto_launch=True), args.bit_seq)
@@ -4064,10 +4183,15 @@ def main() -> None:
                 win = _choose_bit_window(f"要把 [{ident}] 登录到第几个比特窗口")
                 if not win:
                     raise SystemExit("未选择比特窗口")
-            login_with_bitbrowser(info["session_token"], ident, win, device_id=info.get("device_id", ""))
+            login_with_bitbrowser(
+                info["session_token"], ident, win,
+                device_id=info.get("device_id", ""), source_file=source_file,
+            )
             print(f"已在比特浏览器窗口 [{win.get('seq')}] 打开：{ident}")
         else:
-            prof = login_with_chrome(info["session_token"], ident, info.get("device_id", ""))
+            prof = login_with_chrome(
+                info["session_token"], ident, info.get("device_id", ""), source_file=source_file
+            )
             print(f"已拉起纯净 Chrome：{ident}（目录：{prof.name}）")
         return
 

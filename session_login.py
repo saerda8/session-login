@@ -304,9 +304,12 @@ def delete_account(
     removed = False
     if profiles_root.exists():
         removed = logout_account_profile(identity, profiles_root) or removed
-    if json_path.is_file():
-        json_path.unlink()
-        removed = True
+    try:
+        if json_path.is_file():
+            json_path.unlink()
+            removed = True
+    finally:
+        _forget_retired_tokens(identity, directory)
     if _try_clear_bit_for_identity(identity, api_base=api_base, state_file=state_file):
         removed = True
     return removed
@@ -913,6 +916,8 @@ def _merge_cookie_token(identity: str, token: str) -> bool:
     if "accessToken" in target and prev_access and prev_access == prev_session:
         target["accessToken"] = token
     after = json.dumps(old, ensure_ascii=False)
+    if prev_session and prev_session != token:
+        _remember_retired_tokens(identity, prev_session)
     if after == before:
         return False
     save_account(after, identity, ACCOUNTS)
@@ -921,6 +926,102 @@ def _merge_cookie_token(identity: str, token: str) -> bool:
 
 def _account_record_path(identity: str) -> Path:
     return ACCOUNTS / f"{_safe(identity or 'default')}.json"
+
+
+def _token_history_path(directory: Path | None = None) -> Path:
+    return (directory if directory is not None else ACCOUNTS) / ".token_history"
+
+
+def _token_fingerprint(token: str) -> str:
+    text = str(token or "")
+    if not text:
+        return ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+
+
+def _load_retired_tokens(identity: str, directory: Path | None = None) -> list[str]:
+    path = _token_history_path(directory)
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    items = data.get(_safe(identity or "default"))
+    if not isinstance(items, list):
+        return []
+    return [str(item) for item in items if item]
+
+
+def _remember_retired_tokens(
+    identity: str, *tokens: str, directory: Path | None = None
+) -> None:
+    """记录已被页面轮换作废的令牌指纹（只存哈希，不存令牌原文）。"""
+    fps = [_token_fingerprint(token) for token in tokens if token]
+    fps = [fp for fp in fps if fp]
+    if not fps:
+        return
+    path = _token_history_path(directory)
+    data: dict = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    key = _safe(identity or "default")
+    existing = data.get(key) if isinstance(data.get(key), list) else []
+    ordered = [str(item) for item in existing if item]
+    changed = False
+    for fp in fps:
+        if fp in ordered:
+            continue
+        ordered.append(fp)
+        changed = True
+    if len(ordered) > 200:
+        ordered = ordered[-200:]
+        changed = True
+    if not changed:
+        return
+    data[key] = ordered
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _forget_retired_tokens(identity: str, directory: Path | None = None) -> None:
+    path = _token_history_path(directory)
+    if not path.is_file():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    key = _safe(identity or "default")
+    if key not in data:
+        return
+    del data[key]
+    try:
+        if data:
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        else:
+            path.unlink()
+    except Exception:
+        pass
+
+
+def _is_retired_token(identity: str, token: str) -> bool:
+    fp = _token_fingerprint(token)
+    if not fp:
+        return False
+    return fp in _load_retired_tokens(identity)
 
 
 def _prefer_newer_saved_info(
@@ -933,19 +1034,25 @@ def _prefer_newer_saved_info(
         return info, False
     src = session_file if session_file is not None else DEFAULT_SESSION_FILE
     try:
-        if not src.is_file():
-            return info, False
-        if acct.stat().st_mtime <= src.stat().st_mtime:
-            return info, False
-        src_info = read_session(src.read_text(encoding="utf-8-sig"))
-        if (src_info.get("identity") or "default") != identity:
-            return info, False
-        if src_info.get("session_token") != info.get("session_token"):
-            return info, False
+        incoming = str(info.get("session_token") or "")
         saved = read_session(acct.read_text(encoding="utf-8-sig"))
-        if not saved.get("session_token") or saved["session_token"] == info.get("session_token"):
+        saved_token = str(saved.get("session_token") or "")
+        if not saved_token or saved_token == incoming:
             return info, False
-        return saved, True
+        # 已记录为轮换作废的令牌：即使把旧内容重新保存成更新的文件时间，也不覆盖当前登录态
+        retired = _load_retired_tokens(identity)
+        if _token_fingerprint(incoming) in retired:
+            return saved, True
+        # 兼容升级前的旧判断：该账号还没有令牌历史时，用文件时间兜底一次
+        if not retired and src.is_file() and acct.stat().st_mtime > src.stat().st_mtime:
+            src_info = read_session(src.read_text(encoding="utf-8-sig"))
+            if (src_info.get("identity") or "default") != identity:
+                return info, False
+            if src_info.get("session_token") != incoming:
+                return info, False
+            _remember_retired_tokens(identity, incoming)
+            return saved, True
+        return info, False
     except (Exception, SystemExit):
         return info, False
 
@@ -961,10 +1068,14 @@ def _resolve_token_before_write(
     if not saved_token or saved_token == token:
         return token, False
     if saved_token_before and token == saved_token_before and saved_token != saved_token_before:
+        _remember_retired_tokens(identity, token)
+        return saved_token, True
+    retired = _load_retired_tokens(identity)
+    if _token_fingerprint(token) in retired:
         return saved_token, True
     src = source_file if source_file is not None else DEFAULT_SESSION_FILE
     try:
-        if src.is_file():
+        if not retired and src.is_file():
             src_info = read_session(src.read_text(encoding="utf-8-sig"))
             acct = _account_record_path(identity)
             if (
@@ -973,6 +1084,7 @@ def _resolve_token_before_write(
                 and acct.is_file()
                 and acct.stat().st_mtime > src.stat().st_mtime
             ):
+                _remember_retired_tokens(identity, token)
                 return saved_token, True
     except (Exception, SystemExit):
         pass

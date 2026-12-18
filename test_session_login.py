@@ -1414,3 +1414,75 @@ def test_sync_loop_rechecks_cookie_before_healing_with_old_token(monkeypatch):
     session_login._sync_session_loop(1234, "a@b.test")
     assert state["repairs"] == 0
     assert state["merged"] == ["a" * 30 + "b" * 30, "c" * 30 + "d" * 30]
+
+
+def test_merge_cookie_token_records_retired_fingerprint_without_plaintext(tmp_path, monkeypatch):
+    accounts = tmp_path / "accounts"
+    monkeypatch.setattr(session_login, "ACCOUNTS", accounts)
+    ident = "a@b.test"
+    _write_json(accounts / f"{ident}.json", {"sessionToken": "old-tok-123", "user": {"email": ident}})
+    assert session_login._merge_cookie_token(ident, "new-tok-456") is True
+    history = (accounts / ".token_history").read_text(encoding="utf-8")
+    assert "old-tok-123" not in history
+    assert "new-tok-456" not in history
+    assert session_login._is_retired_token(ident, "old-tok-123") is True
+    assert session_login._is_retired_token(ident, "new-tok-456") is False
+    assert session_login._is_retired_token("other@b.test", "old-tok-123") is False
+    assert session_login.list_accounts(accounts) == ["a@b.test"]
+
+
+def test_prefer_newer_saved_info_blocks_retired_token_rewritten_with_newer_mtime(tmp_path, monkeypatch):
+    accounts = tmp_path / "accounts"
+    sf = tmp_path / "session.json"
+    monkeypatch.setattr(session_login, "ACCOUNTS", accounts)
+    ident = "a@b.test"
+    acct = accounts / f"{ident}.json"
+    _write_json(sf, {"sessionToken": "old-tok", "user": {"email": ident}})
+    _write_json(acct, {"sessionToken": "rotated-tok", "user": {"email": ident}})
+    # 升级前的状态：文件时间较旧时先按时间判断并记下作废令牌
+    os.utime(sf, (1000, 1000))
+    os.utime(acct, (2000, 2000))
+    chosen, used = session_login._prefer_newer_saved_info(
+        session_login.read_session(sf.read_text(encoding="utf-8")), sf
+    )
+    assert used is True and chosen["session_token"] == "rotated-tok"
+    # 之后把旧内容重新保存成更新的文件时间，也不能覆盖当前登录态
+    os.utime(sf, (3000, 3000))
+    chosen, used = session_login._prefer_newer_saved_info(
+        session_login.read_session(sf.read_text(encoding="utf-8")), sf
+    )
+    assert used is True and chosen["session_token"] == "rotated-tok"
+
+
+def test_prefer_newer_saved_info_accepts_unseen_token_even_with_older_mtime(tmp_path, monkeypatch):
+    accounts = tmp_path / "accounts"
+    sf = tmp_path / "session.json"
+    monkeypatch.setattr(session_login, "ACCOUNTS", accounts)
+    ident = "a@b.test"
+    acct = accounts / f"{ident}.json"
+    _write_json(sf, {"sessionToken": "fresh-login-tok", "user": {"email": ident}})
+    _write_json(acct, {"sessionToken": "previous-tok", "user": {"email": ident}})
+    session_login._remember_retired_tokens(ident, "older-tok")
+    os.utime(sf, (1000, 1000))
+    os.utime(acct, (2000, 2000))
+    chosen, used = session_login._prefer_newer_saved_info(
+        session_login.read_session(sf.read_text(encoding="utf-8")), sf
+    )
+    assert used is False and chosen["session_token"] == "fresh-login-tok"
+
+
+def test_resolve_token_before_write_blocks_retired_token_with_newer_session_file(tmp_path, monkeypatch):
+    accounts = tmp_path / "accounts"
+    sf = tmp_path / "session.json"
+    monkeypatch.setattr(session_login, "ACCOUNTS", accounts)
+    ident = "a@b.test"
+    acct = accounts / f"{ident}.json"
+    _write_json(acct, {"sessionToken": "rotated-tok", "user": {"email": ident}})
+    _write_json(sf, {"sessionToken": "old-tok", "user": {"email": ident}})
+    os.utime(acct, (1000, 1000))
+    os.utime(sf, (3000, 3000))
+    session_login._remember_retired_tokens(ident, "old-tok")
+    token, used = session_login._resolve_token_before_write(
+        ident, "old-tok", "old-tok", source_file=sf
+    )
+    assert used is True and token == "rotated-tok"

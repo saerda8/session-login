@@ -1128,6 +1128,267 @@ def _recover_session(ws_url: str) -> bool:
         return False
 
 
+def _is_local_ws(ws_url: str) -> bool:
+    low = str(ws_url or "").lower()
+    return low.startswith(("ws://127.0.0.1", "ws://localhost", "ws://[::1]"))
+
+
+def _page_has_session_expired(ws_url: str) -> bool:
+    """只读页面文本：识别“登录会话已过期”，不发网络请求、不刷新。"""
+    if not _is_local_ws(ws_url):
+        return False
+    expr = r"""(() => {
+      try {
+        const path = String(location.pathname || '');
+        if (/\/(auth\/login|auth\/log-in|login)(\/|$)/i.test(path)) return true;
+        const textParts = [];
+        for (const n of document.querySelectorAll('[role="dialog"], [role="alert"], [data-testid*="expired"], [data-testid*="session"]')) {
+          textParts.push(n.innerText || '');
+        }
+        const composer = document.querySelector('#prompt-textarea, [contenteditable="true"], textarea[data-id="root"]');
+        if (!composer) textParts.push((document.body && document.body.innerText) || '');
+        const text = textParts.join(' ').slice(0, 6000);
+        return /登录会话已过期|请重新登录|登录已过期|会话已过期|已退出登录|Your session has expired|Your session has ended|Session expired|Please log in again|Log in to continue|You've been logged out|You have been logged out/i.test(text);
+      } catch (e) { return false; }
+    })()"""
+    try:
+        res = _cdp_call(ws_url, [("Runtime.evaluate", {"expression": expr, "returnByValue": True})])
+        return bool((res[0].get("result") or {}).get("value")) if res else False
+    except Exception:
+        return False
+
+
+def _page_is_login_screen(ws_url: str) -> bool:
+    """只读页面状态：识别登录页/登录表单，避免守护用旧 Cookie 把用户刚打开的登录页冲掉。"""
+    if not _is_local_ws(ws_url):
+        return False
+    expr = r"""(() => {
+      try {
+        const path = String(location.pathname || '');
+        if (/\/(auth\/login|auth\/log-in|login)(\/|$)/i.test(path)) return true;
+        if (document.querySelector('input[type=password], input[name=email]')) return true;
+        for (const n of document.querySelectorAll('[role="dialog"], [role="alert"], [data-testid*="expired"], [data-testid*="session"]')) {
+          if (/请重新登录|登录会话已过期|登录已过期|会话已过期|Your session has expired|Your session has ended|Session expired|Please log in again/i.test(n.innerText || '')) return true;
+        }
+        const composer = document.querySelector('#prompt-textarea, [contenteditable="true"], textarea[data-id="root"]');
+        if (composer) return false;
+        const text = String((document.body && document.body.innerText) || '').slice(0, 3000);
+        return /请重新登录|登录会话已过期|Your session has expired|Please log in again/i.test(text);
+      } catch (e) { return false; }
+    })()"""
+    try:
+        res = _cdp_call(ws_url, [("Runtime.evaluate", {"expression": expr, "returnByValue": True})])
+        return bool((res[0].get("result") or {}).get("value")) if res else False
+    except Exception:
+        return False
+
+
+def _account_chrome_running(profile_dir: Path) -> bool:
+    port = _load_debug_port(profile_dir)
+    return bool(port and _port_alive(port))
+
+
+def _close_account_chrome_window(profile_dir: Path, timeout: float = 6.0) -> bool:
+    """通过调试口正常关闭本工具启动的同账号 Chrome 窗口，避免两个窗口抢同一份会话。"""
+    port = _load_debug_port(profile_dir)
+    if not (port and _port_alive(port)):
+        return False
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.0) as resp:
+            ws_url = str(json.loads(resp.read().decode("utf-8")).get("webSocketDebuggerUrl") or "")
+        if ws_url:
+            _cdp_call(ws_url, [("Browser.close", {})])
+    except Exception:
+        return False
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _port_alive(port):
+            return True
+        time.sleep(0.2)
+    return not _port_alive(port)
+
+
+def _enum_visible_windows() -> list[tuple[int, int, str]]:
+    """返回本机所有可见顶层窗口的 (句柄, 进程 PID, 标题)。"""
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        windows: list[tuple[int, int, str]] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _callback(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            title = str(buf.value or "").strip()
+            if title:
+                windows.append((int(hwnd), int(pid.value), title))
+            return True
+
+        user32.EnumWindows(_callback, 0)
+        return windows
+    except Exception:
+        return []
+
+
+def _chrome_root_commandlines() -> dict[int, str]:
+    """返回本机所有 Chrome 主进程的 PID 与命令行（用于区分普通 Chrome 与本工具窗口）。"""
+    if os.name != "nt":
+        return {}
+    out: dict[int, str] = {}
+    try:
+        res = subprocess.run(
+            ["wmic", "process", "where", "name='chrome.exe'", "get", "ProcessId,CommandLine", "/format:csv"],
+            capture_output=True, text=True, errors="ignore", timeout=8,
+        )
+        for line in (res.stdout or "").splitlines():
+            raw = line.strip()
+            if not raw or raw.lower().startswith("node,") or "," not in raw:
+                continue
+            head, sep, tail = raw.rpartition(",")
+            if not sep or not tail.strip().isdigit():
+                continue
+            # 去掉开头的计算机名及其后的逗号
+            _, _, cmdline = head.partition(",")
+            out[int(tail.strip())] = cmdline
+    except Exception:
+        out = {}
+    if out:
+        return out
+    # 新版 Windows 可能已移除 wmic，用 PowerShell 兜底
+    try:
+        res = subprocess.run(
+            [
+                "powershell", "-NoProfile", "-Command",
+                "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+                "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
+            ],
+            capture_output=True, text=True, errors="ignore", timeout=12,
+        )
+        data = json.loads((res.stdout or "").strip() or "[]")
+        rows = data if isinstance(data, list) else [data]
+        for row in rows:
+            if isinstance(row, dict) and str(row.get("ProcessId") or "").isdigit():
+                out[int(row["ProcessId"])] = str(row.get("CommandLine") or "")
+    except Exception:
+        return {}
+    return out
+
+
+def _foreign_chatgpt_window_handles(
+    cmds: dict[int, str] | None = None,
+) -> list[tuple[int, str]]:
+    """返回不属于本工具的、标题含 ChatGPT/OpenAI 的普通 Chrome 窗口句柄与标题。"""
+    commands = _chrome_root_commandlines() if cmds is None else cmds
+    if not commands:
+        return []
+    here = str(HERE).replace("\\", "/").lower()
+    tool_pids = {
+        pid for pid, cmd in commands.items()
+        if here in cmd.replace("\\", "/").lower()
+    }
+    found: list[tuple[int, str]] = []
+    for hwnd, pid, title in _enum_visible_windows():
+        if pid not in commands or pid in tool_pids:
+            continue
+        low = title.lower()
+        if "chatgpt" in low or "openai" in low:
+            found.append((hwnd, title))
+    return found
+
+
+def _list_foreign_chatgpt_windows() -> list[str]:
+    return [title for _hwnd, title in _foreign_chatgpt_window_handles()]
+
+
+def _post_wm_close(entries: list[tuple[int, str]]) -> None:
+    if not entries or os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+        for hwnd, _title in entries:
+            # WM_CLOSE：只正常关闭这一个窗口，不杀 Chrome 进程，也不影响其它普通窗口
+            user32.PostMessageW(hwnd, 0x0010, 0, 0)
+    except Exception:
+        pass
+
+
+_FOREIGN_CLEAR_AT = 0.0
+
+
+def _clear_foreign_chatgpt_windows(wait_seconds: float = 90.0, strict: bool = True) -> bool:
+    """打开工具窗口前，自动关掉普通 Chrome 里开着的 ChatGPT 窗口，避免两边抢同一登录会话。"""
+    global _FOREIGN_CLEAR_AT
+    now = time.time()
+    if now - _FOREIGN_CLEAR_AT < 2.0:
+        return True
+    _FOREIGN_CLEAR_AT = now
+    cmds = _chrome_root_commandlines()
+    entries = _foreign_chatgpt_window_handles(cmds)
+    if not entries:
+        return True
+    print("\n检测到普通 Chrome 里还开着 ChatGPT 窗口，正在自动关闭，避免两个浏览器同时使用同一登录会话：")
+    for _hwnd, title in entries[:5]:
+        print(f"  - {title}")
+    _post_wm_close(entries)
+    deadline = time.time() + wait_seconds
+    last_nudge = time.time()
+    while time.time() < deadline:
+        time.sleep(0.5)
+        remain = _foreign_chatgpt_window_handles(cmds)
+        if not remain:
+            print("已关闭普通 Chrome 里的 ChatGPT 窗口，继续打开工具窗口。")
+            return True
+        if time.time() - last_nudge >= 12.0:
+            last_nudge = time.time()
+            _post_wm_close(remain)
+            print("  （窗口还没关掉；若它正忙，请直接关掉那个 ChatGPT 窗口，程序会自动继续）")
+    if strict:
+        raise SystemExit("普通 Chrome 里的 ChatGPT 窗口仍然开着，已取消打开，避免打开后又掉登录。请关掉后再试。")
+    print("\n普通 Chrome 里的 ChatGPT 窗口仍未关闭，请手动关掉它，否则可能抢占登录会话。")
+    return False
+
+
+def _warn_if_session_expired(target: object, wait_seconds: float = 3.5) -> bool:
+    """打开窗口后短暂观察首屏；若立刻显示会话过期，就在终端提醒一次。"""
+    deadline = time.time() + wait_seconds
+    seen_ws = ""
+    while time.time() < deadline:
+        ws = _first_chatgpt_ws(target)
+        if ws:
+            seen_ws = ws
+            if _page_has_session_expired(ws):
+                return True
+            time.sleep(1.5)
+            ws2 = _first_chatgpt_ws(target) or seen_ws
+            return _page_has_session_expired(ws2)
+        time.sleep(0.25)
+    return False
+
+
 def _account_session_token(identity: str) -> str:
     try:
         return str(read_session(load_account(identity))["session_token"])
@@ -1236,13 +1497,23 @@ def _sync_session_loop(
     had_login = False
     baseline = ""
     guarded_ws: set[str] = set()
+    stale_login = False
+    recover_attempted = False
+    ticks = 0
     while True:
+        ticks += 1
         if not _port_alive(watch_target):
             misses += 1
             if misses >= 80:  # 窗口关闭约 80 秒后自动退出
                 return
             time.sleep(interval)
             continue
+
+        if ticks % 30 == 0:
+            try:
+                _clear_foreign_chatgpt_windows(wait_seconds=3.0, strict=False)
+            except Exception:
+                pass
 
         targets = _list_page_targets(watch_target)
         payment_pages = [t for t in targets if _is_payment_url(str(t.get("url") or ""))]
@@ -1307,21 +1578,8 @@ def _sync_session_loop(
                         baseline = sig
                 time.sleep(interval)
                 continue
-            # 页面停在 auth.openai.com 登录页等非首页：本地 Cookie 还在就直接拉回首页
-            for target in targets:
-                url = str(target.get("url") or "")
-                ws = str(target.get("webSocketDebuggerUrl") or "")
-                if not ws or "auth.openai.com" not in url or "/authorize" in url:
-                    continue
-                token = _token_from_chunks(_token_chunks_from(ws))
-                if token:
-                    _repair_runtime_cookies(ws, token, _account_device_id(identity), navigate=CHATGPT)
-                    _log_sync(identity, "窗口停在非首页，已按本地凭据拉回首页")
-                    misses = 0
-                    had_login = True
-                    baseline = ""
-                    break
-            # 结算/支付页或页面还没就绪：不联网、不刷新，也不计入掉线
+            # 页面停在登录/授权流程（auth.openai.com 等）时不拉回、不刷新、不重写，
+            # 让用户能在窗口内正常完成登录；登录成功后的新 Cookie 会由下面的回读逻辑写回存档。
             time.sleep(interval)
             continue
 
@@ -1335,31 +1593,51 @@ def _sync_session_loop(
             if local_sig != baseline:
                 _merge_cookie_token(identity, token_now)
                 baseline = local_sig
+                if stale_login:
+                    stale_login = False
+                    recover_attempted = False
+                    _log_sync(identity, "窗口已重新登录，新凭据已写回存档")
+            # 每 2 秒只读页面文本，识别服务端判定的登录过期；识别到后不再用旧 Cookie 覆盖/刷新
+            if ticks % 2 == 0 and not stale_login and _page_has_session_expired(ws_url):
+                stale_login = True
+                _log_sync(identity, "页面提示登录会话已过期，已停止自动重写旧凭据")
+                print(f"\n[{identity}] 检测到登录会话已过期，已停止用旧凭据覆盖，尝试在窗口内重新授权...")
+                if not recover_attempted:
+                    recover_attempted = True
+                    if _recover_session(ws_url):
+                        _log_sync(identity, "已触发窗口内重新授权")
         else:
             misses += 1
             baseline = ""
-
-        if misses >= 3 and had_login and ws_url and repairs < 2:
-            token = _account_session_token(identity)
-            if token and _repair_runtime_cookies(
-                ws_url, token, _account_device_id(identity), navigate=CHATGPT
-            ):
-                repairs += 1
-                _log_sync(identity, "掉登录已就地重写凭据并刷新")
-                print(f"\n[{identity}] 检测到掉登录，已就地重写登录凭据并刷新页面。")
+            if ws_url and _page_is_login_screen(ws_url):
+                # 页面停在登录页：不用旧 Cookie 覆盖、不刷新，守护继续留着等新 Cookie 回读
                 misses = 0
-                baseline = ""
                 time.sleep(interval)
                 continue
-        if misses >= 3 and had_login and ws_url and recovered < 2:
-            if _recover_session(ws_url):
-                recovered += 1
-                _log_sync(identity, "已触发窗口内重新授权")
-                print(f"\n[{identity}] 检测到登录失效，已在窗口内自动重新授权，请稍候...")
-            misses = 0
-            baseline = ""
-            time.sleep(interval)
-            continue
+
+        if misses >= 3 and had_login and not stale_login and ws_url:
+            if repairs < 2:
+                token = _account_session_token(identity)
+                if token and _repair_runtime_cookies(
+                    ws_url, token, _account_device_id(identity), navigate=CHATGPT
+                ):
+                    repairs += 1
+                    _log_sync(identity, "掉登录已就地重写凭据并刷新")
+                    print(f"\n[{identity}] 检测到掉登录，已就地重写登录凭据并刷新页面。")
+                    misses = 0
+                    baseline = ""
+                    time.sleep(interval)
+                    continue
+            if recovered < 2:
+                if _recover_session(ws_url):
+                    recovered += 1
+                    recover_attempted = True
+                    _log_sync(identity, "已触发窗口内重新授权")
+                    print(f"\n[{identity}] 检测到登录失效，已在窗口内自动重新授权，请稍候...")
+                    misses = 0
+                    baseline = ""
+                    time.sleep(interval)
+                    continue
         if misses >= 40:
             return
         time.sleep(interval)
@@ -1368,8 +1646,18 @@ def _sync_session_loop(
 def login_with_chrome(session_token: str, identity: str, device_id: str = "") -> Path:
     profile_dir = account_profile_dir(identity or "default")
     chrome_exe = find_chrome_exe()
+    _clear_foreign_chatgpt_windows()
+    _close_other_bit_windows_for_account(identity or "default")
+    if _account_chrome_running(profile_dir):
+        if _close_account_chrome_window(profile_dir):
+            print(f"\n检测到 [{identity}] 的 Chrome 窗口已打开，已先关闭旧窗口再写入最新登录凭据。")
+        else:
+            raise SystemExit(f"[{identity}] 的 Chrome 窗口正在运行且未能自动关闭，请先手动关闭该窗口后再试。")
     write_cookies_offline(profile_dir, session_token, chrome_exe=chrome_exe, device_id=device_id)
     open_clean_chrome(profile_dir, url=CHATGPT, chrome_exe=chrome_exe, sync_identity=identity)
+    port = _load_debug_port(profile_dir)
+    if port and _warn_if_session_expired(port):
+        print("\n检测到窗口提示登录会话已过期：守护会先尝试自动重新授权；若停在登录页，请在该窗口登录一次，新凭据会自动写回存档。")
     return profile_dir
 
 
@@ -1630,6 +1918,37 @@ def _inject_live_browser_and_navigate(
         _cdp_call(ws_url, [("Target.createTarget", {"url": target_url})])
 
 
+def _close_other_bit_windows_for_account(
+    identity: str, keep_seq: str = "", api_base: str | None = None
+) -> None:
+    """同一账号只保留一个运行中的比特窗口，避免两边同时使用同一登录会话。"""
+    if not identity:
+        return
+    try:
+        data = bit_post("/browser/list", {"page": 0, "pageSize": 100}, api_base=api_base, timeout=1.5)
+    except Exception:
+        return
+    items = (data.get("list") if isinstance(data, dict) else None) or []
+    want = f"{REMARK_PREFIX}{identity}".strip().lower()
+    for win in items:
+        if not isinstance(win, dict):
+            continue
+        if keep_seq and str(win.get("seq") or "").strip() == keep_seq:
+            continue
+        if int(win.get("status") or 0) != 1:
+            continue
+        if str(win.get("remark") or "").strip().lower() != want:
+            continue
+        bid = str(win.get("id") or "").strip()
+        if not bid:
+            continue
+        try:
+            bit_post("/browser/close", {"id": bid}, api_base=api_base, timeout=15.0)
+            print(f"\n检测到 [{identity}] 还在比特窗口 #{win.get('seq')} 运行，已自动关闭旧窗口，避免双开抢会话。")
+        except Exception:
+            pass
+
+
 def login_with_bitbrowser(
     session_token: str,
     identity: str,
@@ -1642,6 +1961,10 @@ def login_with_bitbrowser(
     browser_id = str(window.get("id") or "").strip()
     if not browser_id:
         raise SystemExit("比特窗口缺少 id")
+    _clear_foreign_chatgpt_windows()
+    local_profile = account_profile_dir(identity or "default")
+    if _account_chrome_running(local_profile) and _close_account_chrome_window(local_profile):
+        print(f"\n检测到 [{identity}] 的本地 Chrome 窗口正在运行，已自动关闭旧窗口，避免与比特窗口双开。")
 
     detail = window
     try:
@@ -1653,6 +1976,7 @@ def login_with_bitbrowser(
 
     old_remark = str(detail.get("remark") or window.get("remark") or "").strip()
     new_remark = f"{REMARK_PREFIX}{identity or 'default'}"
+    seq_key = str(window.get("seq") or detail.get("seq") or "").strip()
     # 若之前没有我们的备注、或备注的是另一个账号，均按“切换账号”先彻底清空该窗口旧账号网页存储与旧 Cookie
     switching_account = old_remark.lower() != new_remark.lower()
 
@@ -1674,6 +1998,9 @@ def login_with_bitbrowser(
             bit_post("/cache/clear/exceptExtensions", {"ids": [browser_id]}, api_base=base)
         except Exception:
             pass
+
+    # 同一账号若还在别的比特窗口运行，先关掉旧窗口，避免双开抢同一登录会话
+    _close_other_bit_windows_for_account(identity, seq_key, api_base=base)
 
     # 1. 更新窗口备注与默认官网网址
     bit_post(
@@ -1723,15 +2050,19 @@ def login_with_bitbrowser(
             api_base=base,
         )
 
-    seq_key = str(window.get("seq") or "").strip()
     if seq_key:
         state = _load_bit_state(state_file)
+        for old_seq, acc in list(state.items()):
+            if old_seq != seq_key and acc == (identity or "default"):
+                del state[old_seq]
         state[seq_key] = identity or "default"
         _save_bit_state(state, state_file)
 
     # 比特窗口同样挂上独立守护：本地回读凭据写回存档、拦住退出跳转、掉线就地自愈
     if http_addr:
         start_session_sync(http_addr, identity, key=f"bit:{browser_id}")
+        if _warn_if_session_expired(http_addr):
+            print("\n检测到比特窗口提示登录会话已过期：守护会先尝试自动重新授权；若停在登录页，请在该窗口登录一次，新凭据会自动写回存档。")
 
     return opened_dict or {"id": browser_id, "seq": window.get("seq")}
 
@@ -3352,6 +3683,7 @@ def interactive_menu(default_session_file: Path) -> None:
             try:
                 info = read_session(str(default_session_file))
                 ident = info["identity"] or "default"
+                _clear_foreign_chatgpt_windows()
                 alive, why = check_account_alive(info["raw"])
                 existing_prof = account_profile_dir(ident)
                 if not alive and profile_has_login(existing_prof):
@@ -3375,6 +3707,7 @@ def interactive_menu(default_session_file: Path) -> None:
             try:
                 raw = load_account(ident)
                 info = read_session(raw)
+                _clear_foreign_chatgpt_windows()
                 alive, why = check_account_alive(raw)
                 existing_prof = account_profile_dir(ident)
                 if not alive and profile_has_login(existing_prof):
@@ -3393,6 +3726,7 @@ def interactive_menu(default_session_file: Path) -> None:
             try:
                 info = read_session(str(default_session_file))
                 ident = info["identity"] or "default"
+                _clear_foreign_chatgpt_windows()
                 if info["identity"]:
                     save_account(info["raw"], info["identity"])
                 win = _choose_bit_window(f"要把 [{ident}] 登录到第几个比特窗口")
@@ -3410,6 +3744,7 @@ def interactive_menu(default_session_file: Path) -> None:
                     break
                 try:
                     info = read_session(load_account(ident))
+                    _clear_foreign_chatgpt_windows()
                     win = _choose_bit_window(f"要把 [{ident}] 登录到第几个比特窗口")
                     if not win:
                         # 在选比特窗口界面按 0 返回上一页 → 回到选账号列表

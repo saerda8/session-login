@@ -7,9 +7,20 @@ import urllib.request
 import subprocess
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import session_login
+
+
+@pytest.fixture(autouse=True)
+def _isolate_browser_window_hooks(monkeypatch):
+    # 单元测试绝不枚举或关闭本机真实的 Chrome/比特浏览器窗口
+    monkeypatch.setattr(session_login, "_chrome_root_commandlines", lambda: {})
+    monkeypatch.setattr(session_login, "_warn_if_session_expired", lambda *a, **k: False)
+    monkeypatch.setattr(session_login, "_account_chrome_running", lambda d: False)
+    monkeypatch.setattr(session_login, "_FOREIGN_CLEAR_AT", 0.0)
 
 
 def test_read_session_accepts_nested_and_flat(tmp_path):
@@ -1123,3 +1134,160 @@ def test_default_action_js_aborts_credit_purchase_step_when_subscription_fails()
     assert "if (!first.ok || !first.success)" in js
     assert js.index("const first = await send('subscription')") < js.index("const second = await send('credit_purchase')")
     assert js.index("if (!first.ok || !first.success)") < js.index("const second = await send('credit_purchase')")
+
+
+def test_sync_loop_expired_page_avoids_overwriting_old_cookie(monkeypatch):
+    state = {"alive": 0, "repairs": 0, "recover": 0, "expired": 0}
+
+    def fake_alive(port):
+        state["alive"] += 1
+        return state["alive"] <= 2
+
+    def fake_repair(*args, **kwargs):
+        state["repairs"] += 1
+        return True
+
+    def fake_recover(ws):
+        state["recover"] += 1
+        return True
+
+    def fake_expired(ws):
+        state["expired"] += 1
+        return state["expired"] == 1
+
+    monkeypatch.setattr(session_login, "_port_alive", fake_alive)
+    monkeypatch.setattr(
+        session_login, "_list_page_targets",
+        lambda port: [{"type": "page", "url": "https://chatgpt.com/", "webSocketDebuggerUrl": "ws://127.0.0.1:9/1"}],
+    )
+    monkeypatch.setattr(session_login, "_first_chatgpt_ws", lambda port: "ws://127.0.0.1:9/1")
+    monkeypatch.setattr(
+        session_login, "_token_chunks_from",
+        lambda ws: {"__Secure-next-auth.session-token.0": "a" * 30, "__Secure-next-auth.session-token.1": "b" * 30},
+    )
+    monkeypatch.setattr(session_login, "_install_logout_guard", lambda ws: True)
+    monkeypatch.setattr(session_login, "_merge_cookie_token", lambda ident, tok: True)
+    monkeypatch.setattr(session_login, "_page_has_session_expired", fake_expired)
+    monkeypatch.setattr(session_login, "_page_is_login_screen", lambda ws: False)
+    monkeypatch.setattr(session_login, "_repair_runtime_cookies", fake_repair)
+    monkeypatch.setattr(session_login, "_recover_session", fake_recover)
+    monkeypatch.setattr(session_login, "_log_sync", lambda ident, msg: None)
+    monkeypatch.setattr(session_login, "_account_session_token", lambda ident: "saved-token")
+    monkeypatch.setattr(session_login, "_account_device_id", lambda ident: "did")
+    monkeypatch.setattr(session_login.time, "sleep", lambda _s: None)
+    session_login._sync_session_loop(1234, "a@b.test")
+    assert state["expired"] >= 1
+    assert state["recover"] == 1
+    assert state["repairs"] == 0
+
+
+def test_sync_loop_login_page_waits_without_rewrite(monkeypatch):
+    state = {"alive": 0, "repairs": 0, "recover": 0, "login_page": 0}
+
+    def fake_alive(port):
+        state["alive"] += 1
+        return state["alive"] == 1
+
+    def fake_login_page(ws):
+        state["login_page"] += 1
+        return True
+
+    monkeypatch.setattr(session_login, "_port_alive", fake_alive)
+    monkeypatch.setattr(
+        session_login, "_list_page_targets",
+        lambda port: [{"type": "page", "url": "https://chatgpt.com/auth/login", "webSocketDebuggerUrl": "ws://127.0.0.1:9/1"}],
+    )
+    monkeypatch.setattr(session_login, "_first_chatgpt_ws", lambda port: "ws://127.0.0.1:9/1")
+    monkeypatch.setattr(session_login, "_token_chunks_from", lambda ws: {})
+    monkeypatch.setattr(session_login, "_install_logout_guard", lambda ws: True)
+    monkeypatch.setattr(session_login, "_page_is_login_screen", fake_login_page)
+    monkeypatch.setattr(session_login, "_page_has_session_expired", lambda ws: False)
+    monkeypatch.setattr(
+        session_login, "_repair_runtime_cookies",
+        lambda *a, **k: state.__setitem__("repairs", state["repairs"] + 1) or True,
+    )
+    monkeypatch.setattr(
+        session_login, "_recover_session",
+        lambda ws: state.__setitem__("recover", state["recover"] + 1) or True,
+    )
+    monkeypatch.setattr(session_login, "_log_sync", lambda ident, msg: None)
+    monkeypatch.setattr(session_login.time, "sleep", lambda _s: None)
+    session_login._sync_session_loop(1234, "a@b.test")
+    assert state["login_page"] >= 1
+    assert state["repairs"] == 0
+    assert state["recover"] == 0
+
+
+def test_foreign_chatgpt_window_filter_excludes_tool_and_other_windows(monkeypatch):
+    tool_cmd = f"chrome.exe --user-data-dir={session_login.HERE}\\profiles\\a@b.test"
+    monkeypatch.setattr(
+        session_login, "_chrome_root_commandlines",
+        lambda: {100: "chrome.exe --restart", 200: tool_cmd, 300: "chrome.exe --other"},
+    )
+    monkeypatch.setattr(
+        session_login, "_enum_visible_windows",
+        lambda: [
+            (11, 100, "ChatGPT - Google Chrome"),
+            (22, 200, "ChatGPT - Google Chrome"),
+            (33, 300, "Muse - Google Chrome"),
+        ],
+    )
+    entries = session_login._foreign_chatgpt_window_handles()
+    assert entries == [(11, "ChatGPT - Google Chrome")]
+
+
+def test_clear_foreign_windows_posts_close_and_waits_until_gone(monkeypatch):
+    monkeypatch.setattr(session_login, "_FOREIGN_CLEAR_AT", 0.0)
+    scanned = {"n": 0}
+    posted = []
+    monkeypatch.setattr(session_login, "_chrome_root_commandlines", lambda: {100: "chrome.exe --restart"})
+
+    def fake_handles(cmds=None):
+        scanned["n"] += 1
+        return [(11, "ChatGPT - Google Chrome")] if scanned["n"] == 1 else []
+
+    monkeypatch.setattr(session_login, "_foreign_chatgpt_window_handles", fake_handles)
+    monkeypatch.setattr(session_login, "_post_wm_close", lambda entries: posted.extend(h for h, _ in entries))
+    session_login._clear_foreign_chatgpt_windows(wait_seconds=1.0)
+    assert posted == [11]
+
+
+def test_login_with_chrome_closes_existing_window_before_writing(tmp_path, monkeypatch):
+    order = []
+    prof_dir = tmp_path / "prof"
+    monkeypatch.setattr(session_login, "account_profile_dir", lambda ident, *a, **k: prof_dir)
+    monkeypatch.setattr(session_login, "find_chrome_exe", lambda: "chrome.exe")
+    monkeypatch.setattr(session_login, "_clear_foreign_chatgpt_windows", lambda *a, **k: order.append("clear_foreign") or True)
+    monkeypatch.setattr(
+        session_login, "_close_other_bit_windows_for_account",
+        lambda *a, **k: order.append("close_bit"),
+    )
+    monkeypatch.setattr(session_login, "_account_chrome_running", lambda d: True)
+    monkeypatch.setattr(
+        session_login, "_close_account_chrome_window", lambda d: order.append("close_old") or True
+    )
+    monkeypatch.setattr(session_login, "write_cookies_offline", lambda *a, **k: order.append("write"))
+    monkeypatch.setattr(session_login, "open_clean_chrome", lambda *a, **k: order.append("open"))
+    monkeypatch.setattr(session_login, "_load_debug_port", lambda d: 0)
+    session_login.login_with_chrome("tok", "a@b.test")
+    assert order == ["clear_foreign", "close_bit", "close_old", "write", "open"]
+
+
+def test_close_other_bit_windows_for_same_account(monkeypatch):
+    calls = []
+
+    def fake_post(path, payload, **kwargs):
+        calls.append((path, payload))
+        if path == "/browser/list":
+            return {"list": [
+                {"id": "old", "seq": 1, "remark": "ChatGPT: a@b.test", "status": 1},
+                {"id": "keep", "seq": 2, "remark": "ChatGPT: a@b.test", "status": 1},
+                {"id": "other", "seq": 3, "remark": "ChatGPT: x@y.test", "status": 1},
+                {"id": "stopped", "seq": 4, "remark": "ChatGPT: a@b.test", "status": 0},
+            ]}
+        return {}
+
+    monkeypatch.setattr(session_login, "bit_post", fake_post)
+    session_login._close_other_bit_windows_for_account("a@b.test", "2", api_base="http://local")
+    closes = [payload["id"] for path, payload in calls if path == "/browser/close"]
+    assert closes == ["old"]

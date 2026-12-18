@@ -30,7 +30,9 @@
   - 只读本地 Cookie 分片，检测到令牌变化就拼好写回账号存档。
   - 连续 3 次读不到登录时，先用存档令牌在窗口内就地重写凭据并刷新；仍失败则在窗口内重新授权。
   - 拦截退出登录接口请求；页面跳到 logout 路由时立刻拉回首页。
+  - 页面提示“登录会话已过期”时，停止用旧 Cookie 覆盖并改为窗口内重新授权；停在登录页时不刷新、不拉回，登录成功后的新 Cookie 自动写回存档。
   - 全程不调用 `/api/auth/session`；结算页和支付页（`/checkout`、`/payments`、`pay.openai.com`）只做本地 Cookie 只读同步，不刷新、不注入脚本、不导航。
+- **防双开保护**：打开窗口前自动关闭普通 Chrome 里标题含 ChatGPT/OpenAI 的窗口；同账号旧工具窗口、其它已运行的比特窗口也会先关闭，运行期间持续巡看，避免两边同时使用同一份会话导致令牌轮换掉登录。
 - **令牌复用**：每轮操作只取一次 accessToken 缓存复用，遇到 401 才丢弃重取；每次页面内操作后从 Cookie 回写存档，避免旧令牌导致掉登录。
 
 ---
@@ -241,6 +243,8 @@ py -3 session_login.py --delete user@example.com
 - **付款页只读同步**：窗口停在结算/支付页（`/checkout`、`/payments`、`pay.openai.com`）时，只从本地 Cookie 读取最新令牌并写回存档，不注入脚本、不刷新、不导航、不联网、不计入掉线。付款建单轮换令牌后存档也能跟上，下次打开不会用旧令牌覆盖新 Cookie。
 - **掉登录恢复**：此前读到过登录、随后连续 3 次读不到时，先用存档令牌在窗口内就地重写凭据并刷新页面；仍失败则在窗口内触发重新授权。整个窗口期内最多尝试两次。
 - **防退出拦截**：在页面脚本运行前装上防退出脚本，拦截注销接口请求；检测到页面要跳到注销路由时，先回写存档凭据再拉回首页。
+- **防双开保护**：打开窗口前自动关闭普通 Chrome 里标题含 ChatGPT/OpenAI 的窗口；同一账号的旧工具窗口、其它运行中的比特窗口会先关闭，本地 Chrome 与比特窗口也不会同时占用同一账号。守护运行期间每 30 秒巡看一次，发现外部 ChatGPT 窗口会自动关闭，避免两边同时使用同一份会话导致令牌轮换掉登录。
+- **登录页与过期保护**：页面提示登录会话已过期时，停止用旧 Cookie 覆盖，改为在窗口内重新授权；页面停在登录页时不刷新、不拉回、不覆盖，登录成功后的新 Cookie 自动写回存档。
 - **不惹事**：守护不调用 `/api/auth/session`（该接口每次调用都会重签 Cookie，可能导致正在使用的旧令牌失效），不给结算页和支付页注入脚本，窗口里有付款页时也不会把 `auth.openai.com` 页面强行拉回首页。
 - **令牌缓存**：一轮操作只取一次 accessToken（JWT 剩余有效期大于 120 秒时复用），遇到 401 才丢弃重取；每次页面内操作后回写 Cookie 令牌。
 - **查看日志**：守护事件记录在 `profiles/<邮箱>/.sync.log`，不包含令牌和卡信息。
@@ -318,7 +322,10 @@ py -3 session_login.py --delete user@example.com
   - Reads only local cookie chunks; when the token changes, it writes the refreshed token back to the account archive.
   - After 3 consecutive misses (previously seen as logged in), rewrites credentials in place with the archived token and reloads; if that fails, triggers in-window re-authorization.
   - Blocks logout API requests and redirects logout routes back to the homepage.
+  - Stops rewriting old cookies when the page says the session has expired and switches to in-window re-authorization; when the page is on a login screen it does not reload, redirect, or overwrite, and writes the newly obtained cookies back to the archive.
   - Never calls `/api/auth/session`; checkout and payment pages (`/checkout`, `/payments`, `pay.openai.com`) get local read-only cookie sync only — no reload, script injection, or navigation.
+- **Anti-double-open protection**: before opening a window, automatically closes plain Chrome windows whose title contains ChatGPT/OpenAI, any old tool window for the same account, and any other running BitBrowser window for that account. While the keeper runs, it checks every 30 seconds and closes external ChatGPT windows, preventing two browsers from consuming the same session and rotating tokens.
+- **No-login-screen overwrite**: when a login screen or expiry prompt appears, the keeper waits for the new cookies instead of overwriting them; once login succeeds, the new cookies are written back to the archive automatically.
 - **Token reuse**: caches the access token per operation round (reused while JWT remaining lifetime exceeds 120 seconds) and refreshes once on 401; writes updated cookie tokens back to the archive after every in-page action.
 
 ### 3. Files

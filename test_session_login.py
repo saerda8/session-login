@@ -1486,3 +1486,14 @@ def test_resolve_token_before_write_blocks_retired_token_with_newer_session_file
         ident, "old-tok", "old-tok", source_file=sf
     )
     assert used is True and token == "rotated-tok"
+
+
+def test_log_preopen_check_records_result_without_token(tmp_path, monkeypatch):
+    prof = tmp_path / "prof-a"
+    monkeypatch.setattr(session_login, "account_profile_dir", lambda *a, **k: prof)
+    session_login._log_preopen_check("a@b.test", False, "已失效 (token_revoked)", "session.json")
+    session_login._log_preopen_check("a@b.test", True, "有效 (200 OK)", "本机存档")
+    text = (prof / ".sync.log").read_text(encoding="utf-8")
+    assert "打开前只读校验 accessToken（session.json）：失效 - 已失效 (token_revoked)" in text
+    assert "打开前只读校验 accessToken（本机存档）：有效 - 有效 (200 OK)" in text
+    assert len(text.splitlines()) == 2

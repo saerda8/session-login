@@ -248,7 +248,7 @@ py -3 session_login.py --delete user@example.com
 - **登录页与过期保护**：页面提示登录会话已过期时，停止用旧 Cookie 覆盖，改为在窗口内重新授权；页面停在登录页时不刷新、不拉回、不覆盖，登录成功后的新 Cookie 自动写回存档。
 - **不惹事**：守护不调用 `/api/auth/session`（该接口每次调用都会重签 Cookie，可能导致正在使用的旧令牌失效），不给结算页和支付页注入脚本，窗口里有付款页时也不会把 `auth.openai.com` 页面强行拉回首页。
 - **令牌缓存**：一轮操作只取一次 accessToken（JWT 剩余有效期大于 120 秒时复用），遇到 401 才丢弃重取；每次页面内操作后回写 Cookie 令牌。
-- **查看日志**：守护事件记录在 `profiles/<邮箱>/.sync.log`，不包含令牌和卡信息。
+- **查看日志**：守护事件与打开前只读校验结果（有效/失效及原因）、打开后首次过期时间都记录在 `profiles/<邮箱>/.sync.log`，不包含令牌和卡信息，可据此区分是 Session 本身失效还是打开后失效。
 
 如果窗口里已经彻底掉登录、存档令牌也失效，工具会提示你在窗口里手动重新登录一次；重新登录后再次用本工具打开，归档与守护会接着工作。
 
@@ -514,7 +514,7 @@ Card data is only used in process memory and the local browser page; it is never
 - **Logout guard**: injects a page script that blocks logout API calls and redirects logout routes back to the homepage after saving the current token.
 - **Non-intrusive**: never calls `/api/auth/session` (each call re-signs the session cookie and can invalidate a token in active use), never injects scripts into checkout or payment pages, and never pulls an `auth.openai.com` page back to the homepage while a payment page is open in the window.
 - **Token cache**: one access token per operation round, reused while the JWT has more than 120 seconds left, refreshed once on 401; cookie tokens are written back after every in-page action.
-- **Logs**: keeper events go to `profiles/<email>/.sync.log` and contain no tokens or card data.
+- **Logs**: keeper events, the pre-open read-only validation result (valid/invalid with reason), and the first post-open expiry timestamp are written to `profiles/<email>/.sync.log` with no tokens or card data, so you can tell whether the Session was already invalid before opening.
 
 If login is completely lost and the archived token is also invalid, the tool asks you to sign in manually once in the window; reopen the account with this tool afterwards and archiving plus the keeper continue as before.
 

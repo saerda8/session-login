@@ -726,6 +726,20 @@ def _log_sync(identity: str, message: str) -> None:
         pass
 
 
+def _log_preopen_check(
+    identity: str, alive: bool, why: str, source: str = ""
+) -> None:
+    """记录打开浏览器前的只读校验结果，用于区分是 Session 本身失效还是打开后失效。"""
+    try:
+        key = identity or "default"
+        account_profile_dir(key).mkdir(parents=True, exist_ok=True)
+        origin = f"（{source}）" if source else ""
+        status = "有效" if alive else "失效"
+        _log_sync(key, f"打开前只读校验 accessToken{origin}：{status} - {why}")
+    except Exception:
+        pass
+
+
 def _load_watch_pids(profile_dir: Path) -> dict[str, int]:
     path = profile_dir / WATCH_PID_FILE
     try:
@@ -3896,6 +3910,10 @@ def interactive_menu(default_session_file: Path) -> None:
                 info, used_saved = _prefer_newer_saved_info(info, default_session_file)
                 _clear_foreign_chatgpt_windows()
                 alive, why = check_account_alive(info["raw"])
+                _log_preopen_check(
+                    ident, alive, why,
+                    "本机存档" if used_saved else Path(default_session_file).name,
+                )
                 existing_prof = account_profile_dir(ident)
                 if not alive and profile_has_login(existing_prof):
                     open_clean_chrome(existing_prof, url=CHATGPT, sync_identity=ident)
@@ -3927,6 +3945,7 @@ def interactive_menu(default_session_file: Path) -> None:
                 info = read_session(raw)
                 _clear_foreign_chatgpt_windows()
                 alive, why = check_account_alive(raw)
+                _log_preopen_check(ident, alive, why, "本机存档")
                 existing_prof = account_profile_dir(ident)
                 if not alive and profile_has_login(existing_prof):
                     open_clean_chrome(existing_prof, url=CHATGPT, sync_identity=ident)
@@ -3956,6 +3975,13 @@ def interactive_menu(default_session_file: Path) -> None:
                 win = _choose_bit_window(f"要把 [{ident}] 登录到第几个比特窗口")
                 if not win:
                     continue
+                alive, why = check_account_alive(info["raw"])
+                _log_preopen_check(
+                    ident, alive, why,
+                    "本机存档" if used_saved else Path(default_session_file).name,
+                )
+                if not alive:
+                    print(f"\n提醒：该号登录令牌已被服务端判为失效（{why}），打开后可能需要在窗口里重新登录一次。")
                 login_with_bitbrowser(
                     info["session_token"], ident, win,
                     device_id=info.get("device_id", ""), source_file=default_session_file,
@@ -3976,6 +4002,10 @@ def interactive_menu(default_session_file: Path) -> None:
                     if not win:
                         # 在选比特窗口界面按 0 返回上一页 → 回到选账号列表
                         continue
+                    alive, why = check_account_alive(info["raw"])
+                    _log_preopen_check(ident, alive, why, "本机存档")
+                    if not alive:
+                        print(f"\n提醒：该号登录令牌已被服务端判为失效（{why}），打开后可能需要在窗口里重新登录一次。")
                     login_with_bitbrowser(info["session_token"], ident, win, device_id=info.get("device_id", ""))
                     print(f"\n已在比特浏览器窗口 [{win.get('seq')}] 打开：{ident}")
                 except SystemExit as exc:
@@ -4297,6 +4327,13 @@ def main() -> None:
                 "\n检测到该 Session 文件还是上次粘贴时的令牌（首次打开后已被页面自动轮换）；"
                 "已改用本机存档里的当前有效凭据，避免掉登录。"
             )
+        alive, why = check_account_alive(info["raw"])
+        _log_preopen_check(
+            ident, alive, why,
+            "本机存档" if used_saved else (source_file.name if source_file else "Session 参数"),
+        )
+        if not alive:
+            print(f"\n提醒：该号登录令牌已被服务端判为失效（{why}），打开后可能需要在窗口里重新登录一次。")
         if args.browser == "bit" or args.bit_seq:
             if args.bit_seq:
                 win = resolve_bit_window(list_bit_windows(auto_launch=True), args.bit_seq)
